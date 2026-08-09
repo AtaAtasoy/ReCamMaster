@@ -11,6 +11,102 @@ from PIL import Image
 import numpy as np
 import json
 
+def quat_wxyz_to_matrix(q):
+    qw, qx, qy, qz = [float(v) for v in q]
+    norm = np.linalg.norm([qw, qx, qy, qz])
+    if norm <= 0:
+        raise ValueError("Quaternion has zero norm")
+    qw, qx, qy, qz = qw / norm, qx / norm, qy / norm, qz / norm
+    return np.array(
+        [
+            [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+            [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+            [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
+        ],
+        dtype=np.float32,
+    )
+
+
+def load_tum_poses(path):
+    values = np.loadtxt(path, dtype=np.float32)
+    if values.ndim == 1:
+        values = values.reshape(1, -1)
+    if values.shape[1] == 8:
+        values = values[:, 1:]
+    if values.shape[1] != 7:
+        raise ValueError(f"Expected TUM poses with 7 or 8 columns, got {values.shape}")
+
+    c2ws = []
+    for row in values:
+        pose = np.eye(4, dtype=np.float32)
+        pose[:3, 3] = row[:3]
+        pose[:3, :3] = quat_wxyz_to_matrix(row[3:7])
+        c2ws.append(pose)
+    return np.stack(c2ws, axis=0)
+
+
+def load_lifted_json_poses(path):
+    with open(path, "r", encoding="utf-8") as file:
+        payload = json.load(file)
+    frames = sorted(payload.get("frames", []), key=lambda item: int(item.get("frame_index", 0)))
+    if not frames:
+        raise ValueError(f"No frames found in lifted trajectory JSON: {path}")
+
+    c2ws = []
+    for frame in frames:
+        pose = np.eye(4, dtype=np.float32)
+        pose[:3, 3] = np.asarray(frame["camera_position_world_xyz"], dtype=np.float32)
+        quat = frame.get("quaternion_wxyz") or frame.get("source_quaternion_wxyz")
+        pose[:3, :3] = quat_wxyz_to_matrix(quat)
+        c2ws.append(pose)
+    return np.stack(c2ws, axis=0)
+
+
+def load_npz_poses(path):
+    data = np.load(path)
+    for key in ("data", "poses", "c2w", "c2ws"):
+        if key in data:
+            poses = np.asarray(data[key], dtype=np.float32)
+            break
+    else:
+        raise ValueError(f"Pose NPZ must contain one of: data, poses, c2w, c2ws. Found: {list(data.files)}")
+    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
+        raise ValueError(f"Expected pose array with shape (N, 4, 4), got {poses.shape}")
+    return poses
+
+
+def load_pose_matrices(path, pose_format):
+    if pose_format == "auto":
+        suffix = os.path.splitext(path)[1].lower()
+        if suffix == ".npz":
+            pose_format = "npz"
+        elif suffix == ".txt":
+            pose_format = "tum"
+        elif suffix == ".json":
+            pose_format = "lifted_json"
+        else:
+            raise ValueError(f"Cannot infer pose format from extension: {path}")
+    if pose_format == "npz":
+        return load_npz_poses(path)
+    if pose_format == "tum":
+        return load_tum_poses(path)
+    if pose_format == "lifted_json":
+        return load_lifted_json_poses(path)
+    raise ValueError(f"Unsupported pose format: {pose_format}")
+
+
+def make_pose_embedding(c2ws, num_frames, translation_scale):
+    target_pose_count = (num_frames - 1) // 4 + 1
+    pose_indices = np.linspace(0, len(c2ws) - 1, target_pose_count).round().astype(int)
+    sampled_c2ws = c2ws[pose_indices].copy()
+    sampled_c2ws[:, :3, 3] *= translation_scale
+
+    origin_inv = np.linalg.inv(sampled_c2ws[0])
+    relative_poses = np.asarray([origin_inv @ c2w for c2w in sampled_c2ws], dtype=np.float32)
+    pose_embedding = torch.as_tensor(relative_poses[:, :3, :], dtype=torch.bfloat16)
+    return rearrange(pose_embedding, "b c d -> b (c d)")
+
+
 class Camera(object):
     def __init__(self, c2w):
         c2w_mat = np.array(c2w).reshape(4, 4)
@@ -19,9 +115,13 @@ class Camera(object):
 
 class TextVideoCameraDataset(torch.utils.data.Dataset):
     def __init__(self, base_path, metadata_path, args, max_num_frames=81, frame_interval=1, num_frames=81, height=480, width=832, is_i2v=False):
-        metadata = pd.read_csv(metadata_path)
-        self.path = [os.path.join(base_path, "videos", file_name) for file_name in metadata["file_name"]]
-        self.text = metadata["text"].to_list()
+        if args.source_video_path:
+            self.path = [args.source_video_path]
+            self.text = [args.prompt]
+        else:
+            metadata = pd.read_csv(metadata_path)
+            self.path = [os.path.join(base_path, "videos", file_name) for file_name in metadata["file_name"]]
+            self.text = metadata["text"].to_list()
         
         self.max_num_frames = max_num_frames
         self.frame_interval = frame_interval
@@ -31,6 +131,14 @@ class TextVideoCameraDataset(torch.utils.data.Dataset):
         self.is_i2v = is_i2v
         self.args = args
         self.cam_type = self.args.cam_type
+        self.custom_pose_embedding = None
+        if self.args.camera_pose_path:
+            c2ws = load_pose_matrices(self.args.camera_pose_path, self.args.camera_pose_format)
+            self.custom_pose_embedding = make_pose_embedding(
+                c2ws,
+                num_frames=self.num_frames,
+                translation_scale=self.args.camera_translation_scale,
+            )
             
         self.frame_process = v2.Compose([
             v2.CenterCrop(size=(height, width)),
@@ -86,7 +194,15 @@ class TextVideoCameraDataset(torch.utils.data.Dataset):
     
 
     def load_video(self, file_path):
-        start_frame_id = torch.randint(0, self.max_num_frames - (self.num_frames - 1) * self.frame_interval, (1,))[0]
+        max_start_frame_id = self.max_num_frames - (self.num_frames - 1) * self.frame_interval
+        if self.args.start_frame >= 0:
+            start_frame_id = self.args.start_frame
+            if start_frame_id > max_start_frame_id:
+                raise ValueError(f"start_frame {start_frame_id} exceeds maximum valid start frame {max_start_frame_id}")
+        elif max_start_frame_id <= 0:
+            start_frame_id = 0
+        else:
+            start_frame_id = torch.randint(0, max_start_frame_id, (1,))[0]
         frames = self.load_frames_using_imageio(file_path, self.max_num_frames, start_frame_id, self.frame_interval, self.num_frames, self.frame_process)
         return frames
 
@@ -124,8 +240,14 @@ class TextVideoCameraDataset(torch.utils.data.Dataset):
         if video is None:
             raise ValueError(f"{path} is not a valid video.")
         num_frames = video.shape[1]
-        assert num_frames == 81
+        assert num_frames == self.num_frames, (
+            f"Loaded {num_frames} frames, expected {self.num_frames}."
+        )
         data = {"text": text, "video": video, "path": path}
+
+        if self.custom_pose_embedding is not None:
+            data['camera'] = self.custom_pose_embedding
+            return data
 
         # load camera
         tgt_camera_path = "./example_test_data/cameras/camera_extrinsics.json"
@@ -187,6 +309,83 @@ def parse_args():
         default=1,
     )
     parser.add_argument(
+        "--source_video_path",
+        type=str,
+        default="",
+        help="Optional single source video path; bypasses dataset metadata when set.",
+    )
+    parser.add_argument(
+        "--prompt",
+        type=str,
+        default="",
+        help="Prompt/caption used with --source_video_path.",
+    )
+    parser.add_argument(
+        "--camera_pose_path",
+        type=str,
+        default="",
+        help="Optional custom target camera path (.npz, TUM .txt, or lifted trajectory .json).",
+    )
+    parser.add_argument(
+        "--camera_pose_format",
+        type=str,
+        default="auto",
+        choices=["auto", "npz", "tum", "lifted_json"],
+        help="Format of --camera_pose_path.",
+    )
+    parser.add_argument(
+        "--camera_translation_scale",
+        type=float,
+        default=1.0,
+        help="Scale applied to custom camera translations before relative pose embedding.",
+    )
+    parser.add_argument(
+        "--num_frames",
+        type=int,
+        default=81,
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=480,
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=832,
+    )
+    parser.add_argument(
+        "--frame_interval",
+        type=int,
+        default=1,
+    )
+    parser.add_argument(
+        "--start_frame",
+        type=int,
+        default=-1,
+        help="Source video start frame. Negative keeps the original random sampling.",
+    )
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=30,
+    )
+    parser.add_argument(
+        "--num_inference_steps",
+        type=int,
+        default=50,
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+    )
+    parser.add_argument(
+        "--output_name",
+        type=str,
+        default="",
+    )
+    parser.add_argument(
         "--cfg_scale",
         type=float,
         default=5.0,
@@ -231,6 +430,11 @@ if __name__ == '__main__':
         args.dataset_path,
         os.path.join(args.dataset_path, "metadata.csv"),
         args,
+        max_num_frames=args.num_frames,
+        frame_interval=args.frame_interval,
+        num_frames=args.num_frames,
+        height=args.height,
+        width=args.width,
     )
     dataloader = torch.utils.data.DataLoader(
         dataset,
@@ -251,7 +455,11 @@ if __name__ == '__main__':
             source_video=source_video,
             target_camera=target_camera,
             cfg_scale=args.cfg_scale,
-            num_inference_steps=50,
-            seed=0, tiled=True
+            num_inference_steps=args.num_inference_steps,
+            seed=args.seed, tiled=True
         )
-        save_video(video, os.path.join(output_dir, f"video{batch_idx}.mp4"), fps=30, quality=5)
+        output_name = args.output_name or f"video{batch_idx}.mp4"
+        if len(dataloader) > 1 and args.output_name:
+            stem, ext = os.path.splitext(args.output_name)
+            output_name = f"{stem}_{batch_idx}{ext or '.mp4'}"
+        save_video(video, os.path.join(output_dir, output_name), fps=args.fps, quality=5)
